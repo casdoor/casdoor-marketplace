@@ -2,9 +2,11 @@ package object
 
 import (
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"sync"
 )
 
 // The files of a paid integration carry the license they were downloaded with: bundle.json gets a "license" field,
@@ -32,18 +34,68 @@ func getWatermarkPayload(license *License) []byte {
 	return payload
 }
 
-// watermarkWasm appends a custom section, which runtimes ignore
-func watermarkWasm(module []byte, license *License) []byte {
+// getWatermarkSection is the custom section appended to a module for the license
+func getWatermarkSection(license *License) []byte {
 	payload := getWatermarkPayload(license)
 	content := appendUleb128(nil, uint32(len(watermarkSectionName)))
 	content = append(content, watermarkSectionName...)
 	content = append(content, payload...)
 
-	res := make([]byte, 0, len(module)+len(content)+6)
-	res = append(res, module...)
-	res = append(res, 0)
+	res := []byte{0}
 	res = appendUleb128(res, uint32(len(content)))
 	return append(res, content...)
+}
+
+// watermarkWasm appends a custom section, which runtimes ignore
+func watermarkWasm(module []byte, license *License) []byte {
+	section := getWatermarkSection(license)
+	res := make([]byte, 0, len(module)+len(section))
+	res = append(res, module...)
+	return append(res, section...)
+}
+
+// the SHA-256 state after the bytes of a module, by the module's stored checksum: the checksum of the module written
+// for a license only hashes the section on top of it, without reading the module again
+var (
+	moduleHashMutex sync.Mutex
+	moduleHashCache = map[string][]byte{}
+)
+
+func getWatermarkedWasmSha256(id string, version string, path string, license *License) (string, bool, error) {
+	stored := &IntegrationFile{}
+	existed, err := engine.ID([]interface{}{id, version, path}).Cols("sha256").Get(stored)
+	if err != nil || !existed {
+		return "", false, err
+	}
+	key := strings.Join([]string{id, version, path, stored.Sha256}, "\x00")
+	moduleHashMutex.Lock()
+	state, ok := moduleHashCache[key]
+	moduleHashMutex.Unlock()
+
+	h := sha256.New()
+	if ok {
+		err = h.(encoding.BinaryUnmarshaler).UnmarshalBinary(state)
+		if err != nil {
+			return "", false, err
+		}
+	} else {
+		file, err := GetIntegrationFile(id, version, path)
+		if err != nil || file == nil {
+			return "", false, err
+		}
+		h.Write(file.Content)
+		state, err = h.(encoding.BinaryMarshaler).MarshalBinary()
+		if err != nil {
+			return "", false, err
+		}
+		if stored.Sha256 != "" {
+			moduleHashMutex.Lock()
+			moduleHashCache[key] = state
+			moduleHashMutex.Unlock()
+		}
+	}
+	h.Write(getWatermarkSection(license))
+	return hex.EncodeToString(h.Sum(nil)), true, nil
 }
 
 func sha256Hex(data []byte) string {
@@ -73,12 +125,12 @@ func watermarkBundle(id string, version string, bundle []byte, license *License)
 			return nil, err
 		}
 		if module, ok := action["module"].(string); ok && module != "" && !strings.ContainsAny(module, "/\\") {
-			file, err := GetIntegrationFile(id, version, module)
+			sha, found, err := getWatermarkedWasmSha256(id, version, module, license)
 			if err != nil {
 				return nil, err
 			}
-			if file != nil {
-				action["sha256"] = sha256Hex(watermarkWasm(file.Content, license))
+			if found {
+				action["sha256"] = sha
 				files["action.json"], err = json.Marshal(action)
 				if err != nil {
 					return nil, err

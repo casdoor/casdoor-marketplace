@@ -1,6 +1,8 @@
 package object
 
 import (
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,7 +43,29 @@ func GetIntegrationEdition(id string) (string, error) {
 	return integration.Edition, nil
 }
 
+// The checksums of the files written for a license are kept, by the checksum of the stored bundle (which has the
+// checksum of its module) and the license: paid-index.json computed them for every version of every paid integration
+// on each request, reading and hashing all the modules, which took 22 to 27 seconds, and a Casdoor's Marketplace page
+// waited for it (2026-12-27)
+var (
+	watermarkedShaMutex sync.Mutex
+	watermarkedShaCache = map[string]string{}
+)
+
 func getWatermarkedBundleSha256(id string, version string, license *License) (string, error) {
+	stored := &IntegrationFile{}
+	existed, err := engine.ID([]interface{}{id, version, "bundle.json"}).Cols("sha256").Get(stored)
+	if err != nil || !existed {
+		return "", err
+	}
+	key := strings.Join([]string{id, version, stored.Sha256, license.Id, license.Licensee, license.Edition}, "\x00")
+	watermarkedShaMutex.Lock()
+	sha, ok := watermarkedShaCache[key]
+	watermarkedShaMutex.Unlock()
+	if ok {
+		return sha, nil
+	}
+
 	file, err := GetIntegrationFile(id, version, "bundle.json")
 	if err != nil || file == nil {
 		return "", err
@@ -50,5 +74,11 @@ func getWatermarkedBundleSha256(id string, version string, license *License) (st
 	if err != nil {
 		return "", err
 	}
-	return sha256Hex(bundle), nil
+	sha = sha256Hex(bundle)
+	if stored.Sha256 != "" {
+		watermarkedShaMutex.Lock()
+		watermarkedShaCache[key] = sha
+		watermarkedShaMutex.Unlock()
+	}
+	return sha, nil
 }
