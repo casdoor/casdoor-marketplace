@@ -61,41 +61,57 @@ var (
 	moduleHashCache = map[string][]byte{}
 )
 
-func getWatermarkedWasmSha256(id string, version string, path string, license *License) (string, bool, error) {
+// getModuleHashState returns the SHA-256 state after the bytes of a module, cached by its stored checksum
+func getModuleHashState(id string, version string, path string) ([]byte, bool, error) {
 	stored := &IntegrationFile{}
 	existed, err := engine.ID([]interface{}{id, version, path}).Cols("sha256").Get(stored)
 	if err != nil || !existed {
-		return "", false, err
+		return nil, false, err
 	}
 	key := strings.Join([]string{id, version, path, stored.Sha256}, "\x00")
 	moduleHashMutex.Lock()
 	state, ok := moduleHashCache[key]
 	moduleHashMutex.Unlock()
-
-	h := sha256.New()
 	if ok {
-		err = h.(encoding.BinaryUnmarshaler).UnmarshalBinary(state)
-		if err != nil {
-			return "", false, err
-		}
-	} else {
-		file, err := GetIntegrationFile(id, version, path)
-		if err != nil || file == nil {
-			return "", false, err
-		}
-		h.Write(file.Content)
-		state, err = h.(encoding.BinaryMarshaler).MarshalBinary()
-		if err != nil {
-			return "", false, err
-		}
-		if stored.Sha256 != "" {
-			moduleHashMutex.Lock()
-			moduleHashCache[key] = state
-			moduleHashMutex.Unlock()
-		}
+		return state, true, nil
+	}
+
+	file, err := GetIntegrationFile(id, version, path)
+	if err != nil || file == nil {
+		return nil, false, err
+	}
+	h := sha256.New()
+	h.Write(file.Content)
+	state, err = h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		return nil, false, err
+	}
+	if stored.Sha256 != "" {
+		moduleHashMutex.Lock()
+		moduleHashCache[key] = state
+		moduleHashMutex.Unlock()
+	}
+	return state, true, nil
+}
+
+// getWatermarkedWasmSha256FromState hashes the section of the license on top of the state of the module
+func getWatermarkedWasmSha256FromState(state []byte, license *License) (string, error) {
+	h := sha256.New()
+	err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(state)
+	if err != nil {
+		return "", err
 	}
 	h.Write(getWatermarkSection(license))
-	return hex.EncodeToString(h.Sum(nil)), true, nil
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func getWatermarkedWasmSha256(id string, version string, path string, license *License) (string, bool, error) {
+	state, found, err := getModuleHashState(id, version, path)
+	if err != nil || !found {
+		return "", false, err
+	}
+	sha, err := getWatermarkedWasmSha256FromState(state, license)
+	return sha, err == nil, err
 }
 
 func sha256Hex(data []byte) string {
@@ -105,6 +121,13 @@ func sha256Hex(data []byte) string {
 
 // watermarkBundle writes the license into bundle.json and the checksum of the written module into its action.json
 func watermarkBundle(id string, version string, bundle []byte, license *License) ([]byte, error) {
+	return watermarkBundleWith(bundle, license, func(module string) (string, bool, error) {
+		return getWatermarkedWasmSha256(id, version, module, license)
+	})
+}
+
+// watermarkBundleWith is watermarkBundle with the checksum of the written module given by moduleSha256
+func watermarkBundleWith(bundle []byte, license *License, moduleSha256 func(module string) (string, bool, error)) ([]byte, error) {
 	var doc map[string]json.RawMessage
 	err := json.Unmarshal(bundle, &doc)
 	if err != nil {
@@ -125,7 +148,7 @@ func watermarkBundle(id string, version string, bundle []byte, license *License)
 			return nil, err
 		}
 		if module, ok := action["module"].(string); ok && module != "" && !strings.ContainsAny(module, "/\\") {
-			sha, found, err := getWatermarkedWasmSha256(id, version, module, license)
+			sha, found, err := moduleSha256(module)
 			if err != nil {
 				return nil, err
 			}

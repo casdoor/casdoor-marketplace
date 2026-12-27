@@ -89,11 +89,29 @@ func getWatermarkedBundleSha256ByStored(id string, version string, storedSha256 
 		return sha, nil
 	}
 
-	file, err := GetIntegrationFile(id, version, "bundle.json")
-	if err != nil || file == nil {
+	// what a new license needs is kept by the stored bundle too, its content and the state of its module, so the first
+	// paid-index.json of a license is computed in memory: read again for each license it took 28 seconds
+	entry, err := getStoredBundle(id, version, storedSha256)
+	if err != nil || entry == nil {
 		return "", err
 	}
-	bundle, err := watermarkBundle(id, version, file.Content, license)
+	bundle, err := watermarkBundleWith(entry.content, license, func(module string) (string, bool, error) {
+		entry.mutex.Lock()
+		state, ok := entry.moduleStates[module]
+		entry.mutex.Unlock()
+		if !ok {
+			var found bool
+			state, found, err = getModuleHashState(id, version, module)
+			if err != nil || !found {
+				return "", false, err
+			}
+			entry.mutex.Lock()
+			entry.moduleStates[module] = state
+			entry.mutex.Unlock()
+		}
+		sha, err := getWatermarkedWasmSha256FromState(state, license)
+		return sha, err == nil, err
+	})
 	if err != nil {
 		return "", err
 	}
@@ -114,4 +132,38 @@ func WarmPaidIndex() {
 	if err != nil {
 		fmt.Printf("WarmPaidIndex() error: %s\n", err.Error())
 	}
+}
+
+type storedBundle struct {
+	content      []byte
+	mutex        sync.Mutex
+	moduleStates map[string][]byte
+}
+
+var (
+	storedBundleMutex sync.Mutex
+	storedBundleCache = map[string]*storedBundle{}
+)
+
+// getStoredBundle returns the stored bundle of a version, kept by its checksum
+func getStoredBundle(id string, version string, storedSha256 string) (*storedBundle, error) {
+	key := strings.Join([]string{id, version, storedSha256}, "\x00")
+	storedBundleMutex.Lock()
+	entry, ok := storedBundleCache[key]
+	storedBundleMutex.Unlock()
+	if ok {
+		return entry, nil
+	}
+
+	file, err := GetIntegrationFile(id, version, "bundle.json")
+	if err != nil || file == nil {
+		return nil, err
+	}
+	entry = &storedBundle{content: file.Content, moduleStates: map[string][]byte{}}
+	if storedSha256 != "" {
+		storedBundleMutex.Lock()
+		storedBundleCache[key] = entry
+		storedBundleMutex.Unlock()
+	}
+	return entry, nil
 }
