@@ -32,5 +32,7 @@ func main() {
 	routers.InitFrontendProxy(frontendPort)
 	routers.StartFrontend(frontendPort, beego.BConfig.Listen.HTTPPort)
 
+	go object.WarmPaidIndex()
+
 	beego.Run()
 }

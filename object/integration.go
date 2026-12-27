@@ -142,6 +142,20 @@ func getIndex(include func(i *Integration) bool, license *License) (*Index, erro
 		byId[v.IntegrationId] = append(byId[v.IntegrationId], v)
 	}
 
+	storedSha256s := map[string]string{}
+	if license != nil {
+		licensedIds := []string{}
+		for _, i := range integrations {
+			if include(i) && i.Edition != "" && license.Allows(i.Edition) {
+				licensedIds = append(licensedIds, i.Id)
+			}
+		}
+		storedSha256s, err = getStoredBundleSha256s(licensedIds)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	index := &Index{SchemaVersion: 1, GeneratedAt: time.Now().UTC().Format(time.RFC3339), Integrations: []indexIntegration{}, Revoked: []indexRevoked{}}
 	for _, i := range integrations {
 		if !include(i) {
@@ -174,9 +188,11 @@ func getIndex(include func(i *Integration) bool, license *License) (*Index, erro
 			if i.Edition != "" {
 				sha = ""
 				if licensed {
-					sha, err = getWatermarkedBundleSha256(i.Id, v.Version, license)
-					if err != nil {
-						return nil, err
+					if stored, ok := storedSha256s[i.Id+"\x00"+v.Version]; ok {
+						sha, err = getWatermarkedBundleSha256ByStored(i.Id, v.Version, stored, license)
+						if err != nil {
+							return nil, err
+						}
 					}
 				}
 			}

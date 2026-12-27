@@ -1,6 +1,7 @@
 package object
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -58,7 +59,29 @@ func getWatermarkedBundleSha256(id string, version string, license *License) (st
 	if err != nil || !existed {
 		return "", err
 	}
-	key := strings.Join([]string{id, version, stored.Sha256, license.Id, license.Licensee, license.Edition}, "\x00")
+	return getWatermarkedBundleSha256ByStored(id, version, stored.Sha256, license)
+}
+
+// getStoredBundleSha256s reads the checksums of the stored bundles of the integrations in one query: the server of
+// marketplace.casdoor.com reads a database in another country, a query for each version took 5 seconds in all
+func getStoredBundleSha256s(ids []string) (map[string]string, error) {
+	res := map[string]string{}
+	if len(ids) == 0 {
+		return res, nil
+	}
+	var files []*IntegrationFile
+	err := engine.Cols("integration_id", "version", "path", "sha256").In("integration_id", ids).And("path = ?", "bundle.json").Find(&files)
+	if err != nil {
+		return nil, err
+	}
+	for _, file := range files {
+		res[file.IntegrationId+"\x00"+file.Version] = file.Sha256
+	}
+	return res, nil
+}
+
+func getWatermarkedBundleSha256ByStored(id string, version string, storedSha256 string, license *License) (string, error) {
+	key := strings.Join([]string{id, version, storedSha256, license.Id, license.Licensee, license.Edition}, "\x00")
 	watermarkedShaMutex.Lock()
 	sha, ok := watermarkedShaCache[key]
 	watermarkedShaMutex.Unlock()
@@ -75,10 +98,20 @@ func getWatermarkedBundleSha256(id string, version string, license *License) (st
 		return "", err
 	}
 	sha = sha256Hex(bundle)
-	if stored.Sha256 != "" {
+	if storedSha256 != "" {
 		watermarkedShaMutex.Lock()
 		watermarkedShaCache[key] = sha
 		watermarkedShaMutex.Unlock()
 	}
 	return sha, nil
+}
+
+// WarmPaidIndex reads the modules of the paid integrations once when the server starts, so the first licensed Casdoor
+// to open its Marketplace after a restart does not wait for them: read from the database in another country, they
+// took 44 seconds (2026-12-27)
+func WarmPaidIndex() {
+	_, err := GetPaidIndex(&License{Id: "warm-up", Edition: "Enterprise"})
+	if err != nil {
+		fmt.Printf("WarmPaidIndex() error: %s\n", err.Error())
+	}
 }
